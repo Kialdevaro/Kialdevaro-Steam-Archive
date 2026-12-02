@@ -7,7 +7,8 @@ const LEGACY_DATA_PATH = path.join(ROOT_DIR, "games.json");
 const STATE_PATH = path.join(__dirname, "steam-state.json");
 
 const SHARD_SIZE = 1000;
-const DETAIL_BATCH_SIZE = 30;
+const DETAIL_BATCH_SIZE = 25;
+const MAX_DETAIL_ATTEMPTS = 3;
 const COUNTRY_CODE = "id";
 const LANGUAGE = "english";
 
@@ -93,24 +94,33 @@ function writeShards(allGames) {
   return shardNames;
 }
 
-async function fetchJsonSafe(url) {
-  try {
-    const res = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; KialdevaroArchiveBot/1.0)"
+async function fetchJsonSafe(url, retries = 2) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; KialdevaroArchiveBot/1.1)"
+        }
+      });
+      if (res.status === 429) {
+        await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
+        continue;
       }
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      }
+    }
   }
+  return null;
 }
 
-async function discoverSteamAppIds() {
+async function discoverSteamAppIds(discoveryPage = 0) {
   const appMap = new Map();
 
-  // 1. Ambil daftar game dari Steam Featured Categories (Top Sellers, Specials, New Releases, Coming Soon)
+  // 1. Steam Featured Categories
   const featured = await fetchJsonSafe(
     `https://store.steampowered.com/api/featuredcategories/?cc=${COUNTRY_CODE}&l=${LANGUAGE}`
   );
@@ -134,7 +144,7 @@ async function discoverSteamAppIds() {
     }
   }
 
-  // 2. Ambil daftar game dari Steam Featured
+  // 2. Steam Featured Main
   const featuredMain = await fetchJsonSafe(
     `https://store.steampowered.com/api/featured/?cc=${COUNTRY_CODE}&l=${LANGUAGE}`
   );
@@ -158,28 +168,30 @@ async function discoverSteamAppIds() {
     }
   }
 
-  // 3. Ambil halaman hasil pencarian Steam Store (populer & rilisan baru) untuk memperkaya katalog
-  for (const filter of ["topsellers", "popularnew", ""]) {
-    for (let page = 1; page <= 2; page++) {
-      const searchUrl = `https://store.steampowered.com/search/results/?query=&start=${(page - 1) * 50}&count=50&category1=998&filter=${filter}&cc=${COUNTRY_CODE}&l=${LANGUAGE}&json=1`;
-      const data = await fetchJsonSafe(searchUrl);
-      if (data && Array.isArray(data.items)) {
-        for (const item of data.items) {
-          const match = String(item.logo || "").match(/\/apps\/(\d+)\//);
-          const appid = match ? Number(match[1]) : null;
-          if (appid && item.name && !appMap.has(String(appid))) {
-            appMap.set(String(appid), {
-              id: appid,
-              title: item.name,
-              thumbnail: `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appid}/header.jpg`,
-              is_free: false,
-              price_text: ""
-            });
-          }
+  // 3. Steam Search Results (berputar per halaman agar katalog makin luas)
+  const filters = ["topsellers", "popularnew", ""];
+  const baseStart = (discoveryPage % 20) * 50;
+
+  for (const filter of filters) {
+    const start = filter === "" ? baseStart : ((discoveryPage % 10) * 50);
+    const searchUrl = `https://store.steampowered.com/search/results/?query=&start=${start}&count=50&category1=998&filter=${filter}&cc=${COUNTRY_CODE}&l=${LANGUAGE}&json=1`;
+    const data = await fetchJsonSafe(searchUrl);
+    if (data && Array.isArray(data.items)) {
+      for (const item of data.items) {
+        const match = String(item.logo || "").match(/\/apps\/(\d+)\//);
+        const appid = match ? Number(match[1]) : null;
+        if (appid && item.name && !appMap.has(String(appid))) {
+          appMap.set(String(appid), {
+            id: appid,
+            title: item.name,
+            thumbnail: `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appid}/header.jpg`,
+            is_free: false,
+            price_text: ""
+          });
         }
       }
-      await new Promise((r) => setTimeout(r, 300));
     }
+    await new Promise((r) => setTimeout(r, 400));
   }
 
   return Array.from(appMap.values());
@@ -187,7 +199,7 @@ async function discoverSteamAppIds() {
 
 async function fetchSteamAppDetail(appid) {
   const url = `https://store.steampowered.com/api/appdetails?appids=${encodeURIComponent(appid)}&cc=${COUNTRY_CODE}&l=${LANGUAGE}`;
-  const payload = await fetchJsonSafe(url);
+  const payload = await fetchJsonSafe(url, 1);
   if (!payload || !payload[String(appid)] || !payload[String(appid)].success) {
     return null;
   }
@@ -202,11 +214,17 @@ async function run() {
     if (!item || item.id === undefined || item.id === null) continue;
     const key = String(item.id);
     if (!mapById.has(key)) {
-      mapById.set(key, item);
+      mapById.set(key, {
+        detail_attempts: 0,
+        detail_enriched: false,
+        ...item
+      });
     }
   }
 
-  const discoveredList = await discoverSteamAppIds();
+  const state = readJsonSafe(STATE_PATH, { cursor: 0, discoveryPage: 0 });
+  const currentDiscoveryPage = typeof state.discoveryPage === "number" ? state.discoveryPage : 0;
+  const discoveredList = await discoverSteamAppIds(currentDiscoveryPage);
   let addedCount = 0;
 
   for (const item of discoveredList) {
@@ -229,14 +247,14 @@ async function run() {
         discount_percent: 0,
         screenshots: [],
         minimum_system_requirements: "",
-        detail_enriched: false
+        detail_enriched: false,
+        detail_attempts: 0
       });
       addedCount++;
     }
   }
 
   const allGames = Array.from(mapById.values());
-  const state = readJsonSafe(STATE_PATH, { cursor: 0 });
   const startCursor = typeof state.cursor === "number" ? state.cursor : 0;
 
   let enrichedCount = 0;
@@ -245,8 +263,10 @@ async function run() {
 
   while (checked < allGames.length && enrichedCount < DETAIL_BATCH_SIZE) {
     const game = allGames[idx];
-    if (game && !game.detail_enriched) {
+    if (game && !game.detail_enriched && Number(game.detail_attempts || 0) < MAX_DETAIL_ATTEMPTS) {
       const detail = await fetchSteamAppDetail(game.id);
+      game.detail_attempts = Number(game.detail_attempts || 0) + 1;
+
       if (detail) {
         if (detail.type && detail.type !== "game") {
           game.genre = detail.type.toUpperCase();
@@ -302,24 +322,27 @@ async function run() {
 
         game.detail_enriched = true;
         enrichedCount++;
-      } else {
-        // Tandai sudah dicek agar tidak menyumbat antrean jika appid region-locked / tidak tersedia
+      } else if (game.detail_attempts >= MAX_DETAIL_ATTEMPTS) {
         game.detail_enriched = true;
       }
 
-      // Jeda aman agar tidak terkena rate limit Steam Store API
-      await new Promise((r) => setTimeout(r, 1200));
+      await new Promise((r) => setTimeout(r, 1300));
     }
 
     idx = (idx + 1) % Math.max(1, allGames.length);
     checked++;
   }
 
-  fs.writeFileSync(STATE_PATH, JSON.stringify({ cursor: idx }, null, 2) + "\n", "utf8");
+  const nextDiscoveryPage = (currentDiscoveryPage + 1) % 20;
+  fs.writeFileSync(
+    STATE_PATH,
+    JSON.stringify({ cursor: idx, discoveryPage: nextDiscoveryPage }, null, 2) + "\n",
+    "utf8"
+  );
   const shardNames = writeShards(allGames);
 
   console.log(
-    `Selesai. Total: ${allGames.length} game Steam, Baru: ${addedCount}, Detail dilengkapi: ${enrichedCount}, Shards: ${shardNames.join(", ")}`
+    `Selesai. Total: ${allGames.length} game Steam, Baru: ${addedCount}, Detail dilengkapi: ${enrichedCount}, Page: ${currentDiscoveryPage}, Shards: ${shardNames.join(", ")}`
   );
 }
 
