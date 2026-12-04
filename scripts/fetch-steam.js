@@ -39,18 +39,25 @@ function readJsonSafe(filePath, fallback) {
 
 function loadExistingGames() {
   const collected = [];
+  const loadedFiles = new Set();
 
   const indexData = readJsonSafe(INDEX_PATH, null);
   if (indexData && Array.isArray(indexData.shards)) {
     for (const shardFile of indexData.shards) {
-      const list = readJsonSafe(path.join(ROOT_DIR, shardFile), []);
+      const fullPath = path.join(ROOT_DIR, shardFile);
+      if (loadedFiles.has(fullPath)) continue;
+      loadedFiles.add(fullPath);
+      const list = readJsonSafe(fullPath, []);
       if (Array.isArray(list)) collected.push(...list);
     }
   }
 
   for (const fname of fs.readdirSync(ROOT_DIR)) {
     if (/^games-\d+\.json$/.test(fname)) {
-      const list = readJsonSafe(path.join(ROOT_DIR, fname), []);
+      const fullPath = path.join(ROOT_DIR, fname);
+      if (loadedFiles.has(fullPath)) continue;
+      loadedFiles.add(fullPath);
+      const list = readJsonSafe(fullPath, []);
       if (Array.isArray(list)) collected.push(...list);
     }
   }
@@ -59,6 +66,15 @@ function loadExistingGames() {
   if (Array.isArray(legacyList)) collected.push(...legacyList);
 
   return collected;
+}
+
+function sortGamesNewestFirst(games) {
+  return [...games].sort((a, b) => {
+    const timeA = Date.parse((a && (a.updated_at || a.added_at)) || 0) || 0;
+    const timeB = Date.parse((b && (b.updated_at || b.added_at)) || 0) || 0;
+    if (timeB !== timeA) return timeB - timeA;
+    return Number(b && b.id ? b.id : 0) - Number(a && a.id ? a.id : 0);
+  });
 }
 
 function writeShards(allGames) {
@@ -100,7 +116,8 @@ async function fetchJsonSafe(url, retries = 2) {
       const res = await fetch(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (compatible; KialdevaroArchiveBot/1.1)"
-        }
+        },
+        signal: AbortSignal.timeout(15000)
       });
       if (res.status === 429) {
         await new Promise((r) => setTimeout(r, 2500 * (attempt + 1)));
@@ -136,7 +153,8 @@ async function discoverSteamAppIds(discoveryPage = 0) {
               is_free: Boolean(item.final_price === 0),
               price_text: item.final_price === 0
                 ? "Free to Play"
-                : (typeof item.final_price === "number" ? `Rp ${(item.final_price / 100).toLocaleString("id-ID")}` : "")
+                : (typeof item.final_price === "number" ? `Rp ${(item.final_price / 100).toLocaleString("id-ID")}` : ""),
+              discount_percent: Number(item.discount_percent || 0)
             });
           }
         }
@@ -160,7 +178,8 @@ async function discoverSteamAppIds(discoveryPage = 0) {
               is_free: Boolean(item.final_price === 0),
               price_text: item.final_price === 0
                 ? "Free to Play"
-                : (typeof item.final_price === "number" ? `Rp ${(item.final_price / 100).toLocaleString("id-ID")}` : "")
+                : (typeof item.final_price === "number" ? `Rp ${(item.final_price / 100).toLocaleString("id-ID")}` : ""),
+              discount_percent: Number(item.discount_percent || 0)
             });
           }
         }
@@ -186,7 +205,8 @@ async function discoverSteamAppIds(discoveryPage = 0) {
             title: item.name,
             thumbnail: `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appid}/header.jpg`,
             is_free: false,
-            price_text: ""
+            price_text: "",
+            discount_percent: 0
           });
         }
       }
@@ -209,18 +229,23 @@ async function fetchSteamAppDetail(appid) {
 async function run() {
   const existing = loadExistingGames();
   const mapById = new Map();
+  const runTimestamp = new Date().toISOString();
 
-  for (const item of existing) {
-    if (!item || item.id === undefined || item.id === null) continue;
+  existing.forEach((item, index) => {
+    if (!item || item.id === undefined || item.id === null) return;
     const key = String(item.id);
     if (!mapById.has(key)) {
+      const fallbackMs = Date.now() - ((existing.length - index) * 1000);
+      const fallbackIso = new Date(fallbackMs).toISOString();
       mapById.set(key, {
         detail_attempts: 0,
         detail_enriched: false,
+        added_at: fallbackIso,
+        updated_at: fallbackIso,
         ...item
       });
     }
-  }
+  });
 
   const state = readJsonSafe(STATE_PATH, { cursor: 0, discoveryPage: 0 });
   const currentDiscoveryPage = typeof state.discoveryPage === "number" ? state.discoveryPage : 0;
@@ -229,6 +254,7 @@ async function run() {
 
   for (const item of discoveredList) {
     const key = String(item.id);
+    const nowIso = new Date().toISOString();
     if (!mapById.has(key)) {
       mapById.set(key, {
         id: item.id,
@@ -239,22 +265,24 @@ async function run() {
         steam_url: `https://store.steampowered.com/app/${item.id}/`,
         genre: "PC Game",
         platform: "Windows PC",
-        developer: "Developer Resmi",
-        publisher: "Publisher Resmi",
+        developer: "Developer Tercatat",
+        publisher: "Publisher Tercatat",
         release_date: "",
         is_free: Boolean(item.is_free),
-        price_text: item.price_text || (item.is_free ? "Free to Play" : "Cek Harga di Steam"),
-        discount_percent: 0,
+        price_text: item.price_text || (item.is_free ? "Free to Play" : "Cek di Steam Store"),
+        discount_percent: Number(item.discount_percent || 0),
         screenshots: [],
         minimum_system_requirements: "",
         detail_enriched: false,
-        detail_attempts: 0
+        detail_attempts: 0,
+        added_at: nowIso,
+        updated_at: nowIso
       });
       addedCount++;
     }
   }
 
-  const allGames = Array.from(mapById.values());
+  let allGames = sortGamesNewestFirst(Array.from(mapById.values()));
   const startCursor = typeof state.cursor === "number" ? state.cursor : 0;
 
   let enrichedCount = 0;
@@ -321,6 +349,7 @@ async function run() {
         }
 
         game.detail_enriched = true;
+        game.updated_at = new Date().toISOString();
         enrichedCount++;
       } else if (game.detail_attempts >= MAX_DETAIL_ATTEMPTS) {
         game.detail_enriched = true;
@@ -333,10 +362,13 @@ async function run() {
     checked++;
   }
 
+  allGames = sortGamesNewestFirst(allGames);
+  const nextCursor = allGames.length > 0 ? ((idx + addedCount) % allGames.length) : 0;
   const nextDiscoveryPage = (currentDiscoveryPage + 1) % 20;
+
   fs.writeFileSync(
     STATE_PATH,
-    JSON.stringify({ cursor: idx, discoveryPage: nextDiscoveryPage }, null, 2) + "\n",
+    JSON.stringify({ cursor: nextCursor, discoveryPage: nextDiscoveryPage, last_run: runTimestamp }, null, 2) + "\n",
     "utf8"
   );
   const shardNames = writeShards(allGames);
